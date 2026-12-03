@@ -83,3 +83,16 @@ def test_only_ownerless_engines_from_ratica_are_cleaned_up(tmp_path, monkeypatch
     monkeypatch.setattr(lifeline, "_start_time", lambda pid: parents.get(pid))
     assert lifeline.kill_orphans(engines) == 3
     assert [p.killed for p in procs] == [True, True, True, False, False]
+
+
+def test_kill_orphans_supports_multiple_engine_directories(tmp_path, monkeypatch):
+    engines_a = tmp_path / "engines"
+    engines_b = tmp_path / "custom_llama"
+    p1 = FakeProc(10, str(engines_a / "b1" / "llama-server"), 1, 100.0)
+    p2 = FakeProc(11, str(engines_b / "llama-server"), 1, 100.0)
+    p3 = FakeProc(12, str(tmp_path / "other" / "llama-server"), 1, 100.0)
+    procs = [p1, p2, p3]
+    monkeypatch.setattr(lifeline.psutil, "process_iter", lambda attrs=None: iter(procs))
+    monkeypatch.setattr(lifeline, "_start_time", lambda pid: None)
+    assert lifeline.kill_orphans(engines_a, engines_b) == 2
+    assert [p.killed for p in procs] == [True, True, False]

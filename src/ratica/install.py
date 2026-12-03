@@ -4,6 +4,7 @@ Every file is pinned by SHA-256 to exactly what was benchmarked (see bench/RESUL
 Downloads resume after an interruption and are only moved into place once verified.
 """
 import hashlib
+import os
 import shutil
 import tarfile
 import zipfile
@@ -132,6 +133,23 @@ def find_server(folder: Path) -> Path | None:
     return None
 
 
+def _colocate_shared_libs(root: Path, server_dir: Path):
+    """Move runtime shared libraries (e.g. cudart-llama-*/*.so* or *.dll) next to ``llama-server``."""
+    for item in root.rglob("*"):
+        if item.parent == server_dir or not (item.is_file() or item.is_symlink()):
+            continue
+        name = item.name.lower()
+        if not (name.endswith((".dll", ".dylib")) or ".so" in name):
+            continue
+        dest = server_dir / item.name
+        if dest.exists() or dest.is_symlink():
+            continue
+        if item.is_symlink():
+            dest.symlink_to(os.readlink(item))
+        else:
+            shutil.move(str(item), str(dest))
+
+
 def install_engine(system: str, backend: str, on_progress=None, should_stop=None) -> Path:
     """Download and unpack the llama.cpp build for this machine; return the llama-server path."""
     folder = paths.engines_dir() / f"{LLAMA_BUILD}-{backend}"
@@ -147,6 +165,7 @@ def install_engine(system: str, backend: str, on_progress=None, should_stop=None
     server = find_server(tmp)
     if not server:
         raise RuntimeError("llama-server was not found in the downloaded engine")
+    _colocate_shared_libs(tmp, server.parent)
     if system != "Windows":
         server.chmod(0o755)
     tmp.replace(folder)

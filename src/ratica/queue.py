@@ -9,8 +9,8 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from .docmodel import Book
-from .protect import is_intact, protect, unprotect
+from .docmodel import Block, Book, text_hash
+from .protect import is_intact, matching_glossary, protect, unprotect
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS blocks (
@@ -31,15 +31,41 @@ CREATE TABLE IF NOT EXISTS cache (
 """
 
 
+def block_cache_key(block: Block, keep_terms=(), glossary: dict[str, str] | None = None,
+                    cache_salt: str = "") -> str:
+    """Cache key for ``block`` that invalidates only when its text, applicable rules, or model salt change."""
+    matched_keep = sorted({t for t in (*keep_terms, *block.keep)
+                           if t and re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", block.text)})
+    matched_gloss = sorted(matching_glossary(block.text, glossary))
+    if not matched_keep and not matched_gloss and not cache_salt:
+        return block.hash
+    parts = [block.hash]
+    if cache_salt:
+        parts.append(f"salt={cache_salt}")
+    if matched_keep:
+        parts.append("keep=" + "\x1f".join(matched_keep))
+    if matched_gloss:
+        parts.append("gloss=" + "\x1f".join(f"{s}={d}" for s, d in matched_gloss))
+    return text_hash("\x1e".join(parts))
+
+
 class JobStore:
     def __init__(self, path):
         self.db = sqlite3.connect(Path(path))
         self.db.executescript(SCHEMA)
 
-    def load(self, book: Book):
-        rows = [(b.id, b.hash, b.text, int(b.translatable)) for b in book.blocks]
-        # A block whose text changed (new PDF, or improved extraction) starts over; text that
-        # was already translated elsewhere is still reused through its hash.
+    def close(self):
+        self.db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def load(self, book: Book, hashes: dict[str, str] | None = None):
+        rows = [(b.id, hashes[b.id] if hashes else b.hash, b.text, int(b.translatable)) for b in book.blocks]
+        # A block whose text or translation rules changed starts over; unchanged text is reused through its hash.
         self.db.executemany("""
             INSERT INTO blocks (id, hash, src, translatable) VALUES (?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, src = excluded.src,
@@ -73,6 +99,9 @@ class JobStore:
 
     def status(self, block_id: str) -> str:
         return self.db.execute("SELECT status FROM blocks WHERE id = ?", (block_id,)).fetchone()[0]
+
+    def kept_source_ids(self) -> list[str]:
+        return [i for (i,) in self.db.execute("SELECT id FROM blocks WHERE status = 'kept_source'")]
 
 
 MAX_GROWTH = 3  # a translation longer than 3x its source (+ slack) is an answer, not a translation
@@ -143,13 +172,14 @@ def _translate_one(src: str, translate, keep_terms, context: str | None = None) 
 
 
 def translate_book(book: Book, store: JobStore, translate, *, slots: int = 1, keep_terms=(), on_progress=None,
-                   should_stop=None) -> bool:
+                   should_stop=None, glossary: dict[str, str] | None = None, cache_salt: str = "") -> bool:
     """Translate every pending block of ``book`` with ``translate(text) -> text`` and save it in ``store``.
 
     Returns True when the whole book is done, False when ``should_stop()`` asked to pause;
     work in flight is finished and saved before returning.
     """
-    store.load(book)
+    hashes = {b.id: block_cache_key(b, keep_terms, glossary, cache_salt) for b in book.blocks}
+    store.load(book, hashes=hashes)
     inline_code = {b.id: b.keep for b in book.blocks}
 
     # Group pending blocks by source text; reuse anything already translated.

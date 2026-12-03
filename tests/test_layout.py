@@ -398,3 +398,51 @@ def test_a_short_label_may_shrink_further_than_a_paragraph():
     assert LABEL_MIN_SCALE < MIN_SCALE
     assert _min_scale(Block("b", "paragraph", "% Pay", 1)) == LABEL_MIN_SCALE
     assert _min_scale(Block("b", "paragraph", "A sentence of more than three words.", 1)) == MIN_SCALE
+
+
+def test_font_streams_are_deduplicated_across_many_blocks(tmp_path):
+    doc = pymupdf.open()
+    for p in range(3):
+        page = doc.new_page()
+        for i in range(10):
+            y = 70 + i * 65
+            page.insert_textbox(pymupdf.Rect(72, y, 500, y + 50), f"Paragraph {p}-{i}: {LONG_EN}",
+                                fontname="tiro" if i % 2 == 0 else "helv", fontsize=11)
+    src = tmp_path / "many.pdf"
+    doc.save(src)
+    doc.close()
+
+    book = extract(src)
+    tr = {b.id: f"Paragraf {i}: {LONG_TR}" for i, b in enumerate(book.blocks) if b.translatable}
+    report = {}
+    out = write_layout_pdf(book, tr, tmp_path / "many.tr.pdf", report=report)
+
+    assert report["deduplicated_font_streams"] > 20
+    with pymupdf.open(out) as res:
+        font_stream_xrefs = set()
+        for x in range(1, res.xref_length()):
+            if res.xref_get_key(x, "Type")[1] == "/FontDescriptor":
+                for key in ("FontFile", "FontFile2", "FontFile3"):
+                    t, val = res.xref_get_key(x, key)
+                    if t == "xref":
+                        font_stream_xrefs.add(int(val.split()[0]))
+        assert len(font_stream_xrefs) <= 6
+        assert "Paragraf 0:" in res[0].get_text()
+
+
+def test_layout_report_tracks_blocks_that_could_not_fit(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.draw_rect(pymupdf.Rect(68, 86, 112, 104), color=(0, 0, 0), width=0.8)
+    page.draw_rect(pymupdf.Rect(112, 86, 300, 104), color=(0, 0, 0), width=0.8)
+    page.draw_rect(pymupdf.Rect(68, 104, 300, 122), color=(0, 0, 0), width=0.8)
+    page.insert_text((72, 100), "Label", fontname="helv", fontsize=11)
+    page.insert_text((116, 100), "Value", fontname="helv", fontsize=11)
+    doc.save(tmp_path / "tight_report.pdf")
+    doc.close()
+    book = extract(tmp_path / "tight_report.pdf")
+    label = next(b for b in book.blocks if b.text.startswith("Label"))
+    report = {}
+    write_layout_pdf(book, {label.id: "Muito longo " * 40}, tmp_path / "out.pdf", report=report)
+    assert report["skipped_fit"] >= 1
+    assert 1 in report["skipped_pages"]

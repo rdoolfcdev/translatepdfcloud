@@ -14,7 +14,7 @@ from .docmodel import Book
 from .engine import Engine, EngineConfig, make_translator
 from .extract import extract
 from .layout import write_layout_pdf
-from .queue import JobStore, translate_book
+from .queue import JobStore, block_cache_key, translate_book
 from .render import write_epub, write_pdf
 from .tune import measure
 
@@ -131,16 +131,18 @@ def remove_downloads():
     paths.config_path().unlink(missing_ok=True)
 
 
-def work_dir(pdf: Path, out_dir: Path, lang: str) -> Path:
+def work_dir(pdf: Path, out_dir: Path, lang: str, *, create: bool = True) -> Path:
     d = out_dir / f"{pdf.stem}.{lang}.ratica"
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None, source: str = "en",
                   server_url: str | None = None, keep_terms=(), on_progress=None, should_stop=None,
-                  reflow_pdf: bool = False) -> dict:
-    """Translate one PDF. Returns {"finished", "pdf", "epub", "seconds"}; paused jobs resume on the next call.
+                  reflow_pdf: bool = False, *, book: Book | None = None,
+                  glossary: dict[str, str] | None = None) -> dict:
+    """Translate one PDF. Returns {"finished", "pdf", "epub", "seconds", "stats"}; paused jobs resume on the next call.
 
     The PDF keeps the original page layout unless ``reflow_pdf`` asks for a newly typeset book;
     the EPUB is always reflowed.
@@ -148,35 +150,62 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
     pdf = Path(pdf)
     out_dir = Path(out_dir) if out_dir else pdf.parent
     work = work_dir(pdf, out_dir, lang)
-    book = extract(pdf)
-    store = JobStore(work / "job.sqlite")
-    done_before = set(store.translations())
-    new_words = sum(len(b.text.split()) for b in book.blocks
-                    if b.translatable and b.id not in done_before and not store.done_for_hash(b.hash))
-    t0 = time.monotonic()
+    book = book if book is not None else extract(pdf)
+    model_tag = Path(settings.model).name if settings and settings.model else ""
+    cache_salt = f"{source}->{lang}:{model_tag}"
 
-    def run(url, slots):
-        return translate_book(book, store, make_translator(url, source, lang), slots=slots, keep_terms=keep_terms,
-                              on_progress=on_progress, should_stop=should_stop)
+    with JobStore(work / "job.sqlite") as store:
+        done_before = set(store.translations())
+        new_words = sum(
+            len(b.text.split()) for b in book.blocks
+            if b.translatable and b.id not in done_before
+            and not store.done_for_hash(block_cache_key(b, keep_terms, glossary, cache_salt))
+        )
+        t0 = time.monotonic()
 
-    if server_url:
-        finished = run(server_url, settings.slots if settings else 1)
-    else:
-        with Engine(settings.engine_config(), log_path=work / "llama-server.log") as engine:
-            finished = run(engine.url, settings.slots)
+        def run(url, slots):
+            translator = make_translator(url, source, lang, glossary=glossary)
+            return translate_book(book, store, translator, slots=slots, keep_terms=keep_terms,
+                                  on_progress=on_progress, should_stop=should_stop,
+                                  glossary=glossary, cache_salt=cache_salt)
 
-    result = {"finished": finished, "pdf": None, "epub": None, "seconds": time.monotonic() - t0}
+        if server_url:
+            finished = run(server_url, settings.slots if settings else 1)
+        else:
+            with Engine(settings.engine_config(), log_path=work / "llama-server.log") as engine:
+                finished = run(engine.url, settings.slots)
+
+        elapsed = time.monotonic() - t0
+        kept_ids = set(store.kept_source_ids())
+        translations = store.translations() if finished else {}
+
+    translatable_blocks = sum(1 for b in book.blocks if b.translatable)
+    kept_pages = sorted({b.page for b in book.blocks if b.id in kept_ids})
+    stats = {
+        "translatable_blocks": translatable_blocks,
+        "kept_source": len(kept_ids),
+        "kept_source_pages": kept_pages,
+        "skipped_fit": 0,
+        "skipped_overlap": 0,
+        "skipped_pages": [],
+        "deduplicated_font_streams": 0,
+    }
+    result = {"finished": finished, "pdf": None, "epub": None, "seconds": elapsed, "stats": stats}
     # Learn this computer's real speed from whole books run on the installed engine.
     if finished and settings and settings.llama_build and new_words >= LEARN_MIN_WORDS:
         save_settings(learn_speed(settings, new_words, result["seconds"]))
     if finished:
-        translations = store.translations()
         first_heading = next((b.id for b in book.blocks if b.kind == "heading"), None)
         book.title = translations.get(first_heading, book.title)
         pdf_out = out_dir / f"{pdf.stem}.{lang}.pdf"
         if reflow_pdf:
             result["pdf"] = write_pdf(book, translations, pdf_out, lang=lang)
         else:
-            result["pdf"] = write_layout_pdf(book, translations, pdf_out)
+            layout_report: dict = {}
+            result["pdf"] = write_layout_pdf(book, translations, pdf_out, report=layout_report)
+            stats["skipped_fit"] = layout_report.get("skipped_fit", 0)
+            stats["skipped_overlap"] = layout_report.get("skipped_overlap", 0)
+            stats["skipped_pages"] = layout_report.get("skipped_pages", [])
+            stats["deduplicated_font_streams"] = layout_report.get("deduplicated_font_streams", 0)
         result["epub"] = write_epub(book, translations, out_dir / f"{pdf.stem}.{lang}.epub", lang=lang)
     return result

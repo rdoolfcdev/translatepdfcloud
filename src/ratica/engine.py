@@ -1,7 +1,10 @@
 """Run llama-server as a child process on localhost and translate text through it."""
+import os
+import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +13,10 @@ import psutil
 import requests
 
 from . import lifeline
+from .protect import matching_glossary
+
+CJK_CHARS = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 
 LANGUAGES = {
     "en": "English", "tr": "Turkish", "az": "Azerbaijani", "de": "German", "fr": "French", "es": "Spanish",
@@ -70,30 +77,52 @@ class Engine:
         self.log_path = log_path
         self.timeout_s = timeout_s
         self.proc = None
+        self._log_file = None
+
+    def _child_env(self) -> dict[str, str] | None:
+        if sys.platform == "win32":
+            return None
+        env = dict(os.environ)
+        lib_dir = str(Path(self.cfg.server).resolve().parent)
+        existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+        if lib_dir not in existing:
+            env["LD_LIBRARY_PATH"] = ":".join([lib_dir, *existing])
+        return env
 
     def __enter__(self):
-        log = open(self.log_path, "w", encoding="utf-8") if self.log_path else subprocess.DEVNULL
+        self._log_file = open(self.log_path, "w", encoding="utf-8") if self.log_path else None
+        log = self._log_file if self._log_file is not None else subprocess.DEVNULL
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        self.proc = subprocess.Popen(server_args(self.cfg, self.port), stdout=log, stderr=subprocess.STDOUT,
-                                     creationflags=flags)
-        lifeline.bind(self.proc)  # the engine ends with Ratica, even if Ratica crashes
-        _lower_priority(self.proc.pid)
-        deadline = time.monotonic() + self.timeout_s
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"llama-server exited with code {self.proc.returncode}; see {self.log_path}")
-            try:
-                if requests.get(f"{self.url}/health", timeout=2).json().get("status") == "ok":
-                    return self
-            except requests.RequestException:
-                pass
-            time.sleep(0.5)
-        self.__exit__(None, None, None)
-        raise TimeoutError("llama-server did not become ready")
+        try:
+            self.proc = subprocess.Popen(server_args(self.cfg, self.port), stdout=log, stderr=subprocess.STDOUT,
+                                         creationflags=flags, env=self._child_env())
+            lifeline.bind(self.proc)  # the engine ends with Ratica, even if Ratica crashes
+            _lower_priority(self.proc.pid)
+            deadline = time.monotonic() + self.timeout_s
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"llama-server exited with code {self.proc.returncode}; see {self.log_path}")
+                try:
+                    if requests.get(f"{self.url}/health", timeout=2,
+                                    proxies={"http": None, "https": None}).json().get("status") == "ok":
+                        return self
+                except requests.RequestException:
+                    pass
+                time.sleep(0.5)
+            raise TimeoutError("llama-server did not become ready")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, *exc):
-        if self.proc:
-            lifeline.stop(self.proc)
+        try:
+            if self.proc:
+                lifeline.stop(self.proc)
+                self.proc = None
+        finally:
+            if self._log_file is not None:
+                self._log_file.close()
+                self._log_file = None
 
 
 def system_prompt(source: str, target: str) -> str:
@@ -105,27 +134,71 @@ def system_prompt(source: str, target: str) -> str:
             "as it is, including the tags. Do not translate it.")
 
 
-def make_translator(url: str, source: str, target: str, max_tokens: int = 4096):
+def _token_limit(text: str, max_tokens: int) -> int:
+    """Estimate a safe output token cap: stops runaway loops early without truncating compact CJK scripts."""
+    base = len(text) // 2 + 128
+    cjk = len(CJK_CHARS.findall(text))
+    if cjk:
+        base = max(base, cjk * 3 + 128)
+    return min(max_tokens, base)
+
+
+def make_translator(url: str, source: str, target: str, max_tokens: int = 4096, *,
+                    glossary: dict[str, str] | None = None, retries: int = 2, retry_delay: float = 0.5):
     """Return ``translate(text) -> str`` that calls the chat endpoint of a running llama-server."""
     prompt = system_prompt(source, target)
-    session = requests.Session()
+    tls = threading.local()
+
+    def _session() -> requests.Session:
+        s = getattr(tls, "session", None)
+        if s is None:
+            s = requests.Session()
+            if url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+                s.trust_env = False  # never route local llama-server traffic through system proxies
+            tls.session = s
+        return s
+
+    def _post(payload: dict) -> dict:
+        session = _session()
+        last_err = None
+        for attempt in range(retries + 1):
+            try:
+                r = session.post(f"{url}/v1/chat/completions", json=payload, timeout=600)
+                if r.status_code in TRANSIENT_STATUS and attempt < retries:
+                    time.sleep(retry_delay * (2 ** attempt))
+                    continue
+                r.raise_for_status()
+                return r.json()
+            except (requests.Timeout, requests.ConnectionError) as e:
+                last_err = e
+                if attempt < retries:
+                    time.sleep(retry_delay * (2 ** attempt))
+                    continue
+                raise
+        raise last_err
 
     def translate(text: str, context: str | None = None) -> str:
-        # A translation is rarely more than ~1.5x its source; the cap stops a model stuck in a loop early.
-        limit = min(max_tokens, len(text) // 2 + 128)
+        limit = _token_limit(text, max_tokens)
         system = prompt
+        matched = matching_glossary(text, glossary)
+        if matched:
+            pairs = "; ".join(f'"{s}" -> "{d}"' for s, d in matched)
+            system += f" Use these exact translations for the following terms: {pairs}."
         if context:  # a short label alone is ambiguous ("Yüz": a hundred? a face?)
             system += (" The text is a short label, such as a heading, table cell or chart label, on a page that "
                        f"reads: \"{context}\" Use that only to choose the right meaning; translate only the label. "
                        f"It must fit a small space: keep it under {max(round(len(text) * 1.5), len(text) + 4)} "
                        "characters, abbreviating the way your language usually does only if it would be longer.")
-        r = session.post(f"{url}/v1/chat/completions", json={
+        payload = {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
-            "temperature": 0, "max_tokens": limit,
+            "temperature": 0, "max_tokens": limit, "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": False},
-        }, timeout=600)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+        }
+        choice = _post(payload)["choices"][0]
+        if choice.get("finish_reason") == "length" and limit < max_tokens:
+            payload["max_tokens"] = min(max_tokens, max(limit * 2, limit + 256))
+            choice = _post(payload)["choices"][0]
+        return choice["message"]["content"].strip()
 
     translate.accepts_context = True
     return translate

@@ -84,3 +84,17 @@ def test_every_supported_platform_has_pinned_assets():
                             ("Linux", "cpu"), ("Darwin", "metal")]:
         assets = engine_assets(system, backend)
         assert assets and all(len(a.sha256) == 64 for a in assets)
+
+
+def test_colocate_shared_libs_moves_sibling_cudart_next_to_server(tmp_path):
+    from ratica.install import _colocate_shared_libs
+    srv_dir = tmp_path / "llama-b11211"
+    cudart_dir = tmp_path / "cudart-llama-b11211-bin-ubuntu-cuda-12.8-x64"
+    srv_dir.mkdir()
+    cudart_dir.mkdir()
+    (srv_dir / "llama-server").write_bytes(b"bin")
+    (cudart_dir / "libcudart.so.12").write_bytes(b"cudart")
+    (cudart_dir / "libcublas.so.12").write_bytes(b"cublas")
+    _colocate_shared_libs(tmp_path, srv_dir)
+    assert (srv_dir / "libcudart.so.12").read_bytes() == b"cudart"
+    assert (srv_dir / "libcublas.so.12").read_bytes() == b"cublas"

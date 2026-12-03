@@ -108,3 +108,11 @@ def test_downloaded_files_can_be_removed_from_the_window(qtbot, ready, monkeypat
     monkeypatch.setattr(gui, "load_settings", lambda: None)
     w.remove_downloads()
     assert removed and w.setup_box.isVisibleTo(w)
+
+
+def test_opening_a_pdf_does_not_create_work_folder_prematurely(qtbot, ready, book_pdf):
+    w = gui.MainWindow()
+    qtbot.addWidget(w)
+    w.open_pdf(book_pdf)
+    w.set_target("tr")
+    assert not (book_pdf.parent / "book.tr.ratica").exists()

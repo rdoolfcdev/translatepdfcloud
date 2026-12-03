@@ -215,8 +215,11 @@ class MainWindow(QMainWindow):
     def _done_ids(self) -> set[str]:
         if not self.pdf:
             return set()
-        db = work_dir(self.pdf, self.pdf.parent, self.target()) / "job.sqlite"
-        return set(JobStore(db).translations()) if db.exists() else set()
+        db = work_dir(self.pdf, self.pdf.parent, self.target(), create=False) / "job.sqlite"
+        if not db.exists():
+            return set()
+        with JobStore(db) as store:
+            return set(store.translations())
 
     def remove_downloads(self):
         size = downloads_size() / 1e9
@@ -270,8 +273,9 @@ class MainWindow(QMainWindow):
             return
         pages = max((b.page for b in self.book.blocks), default=0)
         words = sum(len(b.text.split()) for b in self.book.blocks if b.translatable)
+        note = " (scanned/image PDF?)" if pages > 0 and words == 0 else ""
         self.book_name.setText(f"<b>{self.pdf.name}</b>")
-        self.book_info.setText(f"{pages} page{'s' if pages != 1 else ''} · {words:,} words to translate")
+        self.book_info.setText(f"{pages} page{'s' if pages != 1 else ''} · {words:,} words to translate{note}")
         sample = " ".join(b.text for b in self.book.blocks if b.translatable)[:20000]
         detected = detect_language(sample)
         if detected in LANGUAGES:
@@ -316,12 +320,14 @@ class MainWindow(QMainWindow):
         self.status.setText("Starting the translation engine…")
         self._refresh()
         keep = [t.strip() for t in self.keep.text().split(",") if t.strip()]
-        pdf, lang, source, settings, url = self.pdf, self.target(), self.source(), self.settings, self.server_url
+        pdf, book, lang, source, settings, url = (
+            self.pdf, self.book, self.target(), self.source(), self.settings, self.server_url
+        )
 
         def work():
             try:
                 result = translate_pdf(pdf, lang, settings, source=source, server_url=url, keep_terms=keep,
-                                       on_progress=lambda d, t: self.bridge.progress.emit(d, t),
+                                       book=book, on_progress=lambda d, t: self.bridge.progress.emit(d, t),
                                        should_stop=lambda: self.pause_requested)
                 self.bridge.done.emit(("translate", result))
             except Exception as e:
@@ -368,7 +374,10 @@ class MainWindow(QMainWindow):
         self.pause_button.setVisible(False)
         self.result = value
         if value["finished"]:
-            self.status.setText(f"Done in {_fmt_minutes(value['seconds'])}. Saved next to the original PDF.")
+            stats = value.get("stats") or {}
+            untouched = stats.get("kept_source", 0) + stats.get("skipped_fit", 0)
+            extra = f" ({untouched} block(s) kept in original.)" if untouched else ""
+            self.status.setText(f"Done in {_fmt_minutes(value['seconds'])}. Saved next to the original PDF.{extra}")
             for b in (self.open_pdf_button, self.open_epub_button, self.open_folder_button):
                 b.setEnabled(True)
         else:

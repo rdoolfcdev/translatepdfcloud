@@ -192,3 +192,20 @@ def test_short_labels_are_sent_with_the_page_as_context(tmp_path):
     assert seen["Slice"] and "Rankings by Year" in seen["Slice"] and "80% slice" in seen["Slice"]
     assert seen["Rankings by Year"] is not None  # three words: short too
     assert seen["The university was in the 80% slice in 2019 and the 45% slice in 2027."] is None
+
+
+def test_changing_keep_terms_invalidates_only_matching_blocks(tmp_path):
+    db = tmp_path / "job.sqlite"
+    book = make_book("Deploy on Kubernetes today.", "Plain unrelated sentence.")
+    calls = []
+
+    def tr(text):
+        calls.append(text)
+        return text.replace("Deploy", "Implante").replace("Plain", "Simples")
+
+    with JobStore(db) as store:
+        translate_book(book, store, tr)
+    calls.clear()
+    with JobStore(db) as store:
+        translate_book(book, store, tr, keep_terms=["Kubernetes"])
+    assert calls == ["Deploy on <keep>Kubernetes</keep> today."]

@@ -155,12 +155,16 @@ def _is_ours(exe: str | None, engines_dir: Path) -> bool:
         return False
 
 
-def kill_orphans(engines_dir: Path) -> int:
-    """Stop engines started from ``engines_dir`` whose parent process is gone. Returns how many."""
+def kill_orphans(*engines_dirs: Path) -> int:
+    """Stop engines started from any of ``engines_dirs`` whose parent process is gone. Returns how many."""
+    dirs = [Path(d) for d in engines_dirs if d]
+    if not dirs:
+        return 0
     killed = 0
     for proc in psutil.process_iter(["pid", "exe"]):
         try:
-            if not _is_ours(proc.info.get("exe"), Path(engines_dir)):
+            exe = proc.info.get("exe")
+            if not any(_is_ours(exe, d) for d in dirs):
                 continue
             ppid = proc.ppid()
             parent_started = None if ppid in (0, 1) else _start_time(ppid)

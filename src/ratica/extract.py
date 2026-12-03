@@ -89,14 +89,14 @@ def _glyph_shape(buffer: bytes):
     for ch in "lIi":
         if not font.has_glyph(ord(ch)):
             continue
-        doc = pymupdf.open()
-        page = doc.new_page(width=200, height=200)
-        try:
-            page.insert_font(fontname="F", fontbuffer=buffer)
-            page.insert_text((50, 150), ch, fontname="F", fontsize=120)
-        except (RuntimeError, ValueError):
-            return None
-        pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=200, height=200)
+            try:
+                page.insert_font(fontname="F", fontbuffer=buffer)
+                page.insert_text((50, 150), ch, fontname="F", fontsize=120)
+            except (RuntimeError, ValueError):
+                return None
+            pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
         widths = []
         for y in range(pix.height):
             row = pix.samples[y * pix.stride: y * pix.stride + pix.width]
@@ -434,13 +434,13 @@ _candidate_grids = {}
 
 def _candidates():
     if not _candidate_grids:
-        doc = pymupdf.open()
-        for ch in GLYPH_CANDIDATES:
-            page = doc.new_page(width=100, height=100)
-            page.insert_text((20, 75), ch, fontname="tiro", fontsize=60)
-            grid = _ink_grid(page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY))
-            if grid:
-                _candidate_grids[ch] = grid
+        with pymupdf.open() as doc:
+            for ch in GLYPH_CANDIDATES:
+                page = doc.new_page(width=100, height=100)
+                page.insert_text((20, 75), ch, fontname="tiro", fontsize=60)
+                grid = _ink_grid(page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY))
+                if grid:
+                    _candidate_grids[ch] = grid
     return _candidate_grids
 
 
@@ -655,12 +655,13 @@ def _merge(blocks: list[Block]) -> list[Block]:
 
 def extract(path) -> Book:
     path = Path(path)
-    doc = pymupdf.open(path)
-    page_dicts = [page.get_text("dict", sort=True) for page in doc]
-    symbolic = symbolic_fonts((s["font"], s["text"]) for d in page_dicts for b in d["blocks"]
-                              for l in b.get("lines", []) for s in l["spans"])
-    raw = list(_raw_blocks(doc, page_dicts, symbolic, font_shapes(doc)))
-    furniture = _furniture_keys(raw, len(doc))
+    with pymupdf.open(path) as doc:
+        page_dicts = [page.get_text("dict", sort=True) for page in doc]
+        symbolic = symbolic_fonts((s["font"], s["text"]) for d in page_dicts for b in d["blocks"]
+                                  for l in b.get("lines", []) for s in l["spans"])
+        raw = list(_raw_blocks(doc, page_dicts, symbolic, font_shapes(doc)))
+        furniture = _furniture_keys(raw, len(doc))
+        doc_title = doc.metadata.get("title")
     # Running headers are translated in place; bare page numbers are dropped.
     for r in raw:
         r["header"] = _is_furniture(r, furniture)
@@ -702,5 +703,5 @@ def extract(path) -> Book:
     _absorb_fragments(blocks)
     blocks = _merge(blocks)
 
-    title = doc.metadata.get("title") or next((b.text for b in blocks if b.kind == "heading"), path.stem)
+    title = doc_title or next((b.text for b in blocks if b.kind == "heading"), path.stem)
     return Book(source=str(path), title=title, blocks=blocks)

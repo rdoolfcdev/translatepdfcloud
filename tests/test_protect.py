@@ -50,3 +50,23 @@ def test_not_intact_when_a_span_is_changed():
 
 def test_unprotect_removes_tags():
     assert unprotect("Run <keep>git status</keep> now.") == "Run git status now."
+    assert unprotect("Run <keep >git status</ keep> now.") == "Run git status now."
+
+
+def test_repeated_span_must_survive_every_occurrence():
+    assert not is_intact("Chame foo() e depois barra.", ["foo()", "foo()"])
+    assert is_intact("Chame foo() e depois foo().", ["foo()", "foo()"])
+
+
+def test_calls_with_args_cli_flags_and_unix_paths_are_kept():
+    _, spans = protect("Call parse_config(path) with --slots using /etc/os-release.")
+    assert spans == ["parse_config(path)", "--slots", "/etc/os-release"]
+
+
+def test_load_and_match_glossary(tmp_path):
+    from ratica.protect import load_glossary, matching_glossary
+    csv_file = tmp_path / "g.csv"
+    csv_file.write_text("# comment\nsource,target\nheap,heap\nthread pool,pool de threads\n", encoding="utf-8")
+    g = load_glossary(csv_file)
+    assert g == {"heap": "heap", "thread pool": "pool de threads"}
+    assert matching_glossary("Allocate on the heap.", g) == [("heap", "heap")]
