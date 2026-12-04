@@ -92,12 +92,51 @@ def load_glossary(path) -> dict[str, str]:
     return glossary
 
 
+WORD = re.compile(r"\w+")
+
+
+class _GlossaryIndex:
+    """Finds a glossary's terms in a text without trying every term on every text.
+
+    A whole-term match always starts its first run of word characters at a word of the text (that is what
+    the ``(?<!\\w)`` guard means), so only terms whose first word occurs in the text are checked, each with
+    its own precompiled pattern. Terms whose first word is not plain ASCII (where Python's case folding and
+    the regex engine's may differ) or that have no word characters are always checked.
+    """
+
+    def __init__(self, glossary: dict[str, str]):
+        self.by_word: dict[str, list] = {}
+        self.always: list = []
+        for order, (src, dst) in enumerate(glossary.items()):
+            entry = (order, src, dst, re.compile(r"(?<!\w)" + re.escape(src) + r"(?!\w)", re.I))
+            first = WORD.search(src)
+            if first and first.group().isascii():
+                self.by_word.setdefault(first.group().casefold(), []).append(entry)
+            else:
+                self.always.append(entry)
+
+    def matches(self, text: str) -> list[tuple[str, str]]:
+        candidates = list(self.always)
+        for word in {w.casefold() for w in WORD.findall(text)}:
+            candidates += self.by_word.get(word, ())
+        return [(src, dst) for _, src, dst, rx in sorted(candidates, key=lambda e: e[0]) if rx.search(text)]
+
+
+_indexes: dict[int, tuple[dict, int, _GlossaryIndex]] = {}
+
+
+def _index_for(glossary: dict[str, str]) -> _GlossaryIndex:
+    cached = _indexes.get(id(glossary))
+    if cached is None or cached[0] is not glossary or cached[1] != len(glossary):
+        if len(_indexes) > 8:
+            _indexes.clear()
+        cached = (glossary, len(glossary), _GlossaryIndex(glossary))
+        _indexes[id(glossary)] = cached
+    return cached[2]
+
+
 def matching_glossary(text: str, glossary: dict[str, str] | None) -> list[tuple[str, str]]:
-    """Return glossary pairs whose source term appears as a whole term in ``text``."""
+    """Return glossary pairs whose source term appears as a whole term in ``text`` (in glossary order)."""
     if not glossary:
         return []
-    hits = []
-    for src, dst in glossary.items():
-        if re.search(r"(?<!\w)" + re.escape(src) + r"(?!\w)", text, re.I):
-            hits.append((src, dst))
-    return hits
+    return _index_for(glossary).matches(text)

@@ -268,56 +268,86 @@ def _plan_page(page, items: list[tuple[Part, str, Block]], *, skipped: list[int]
     return kept
 
 
-def deduplicate_fonts(doc: pymupdf.Document) -> int:
+# Errors MuPDF raises for damaged or unusual objects: PyMuPDF's own (RuntimeError/ValueError) and the raw
+# MuPDF ones (FzErrorFormat "cannot find object in xref" and friends, which are not RuntimeErrors).
+PDF_ERRORS = (RuntimeError, ValueError, getattr(getattr(pymupdf, "mupdf", None), "FzErrorBase", RuntimeError))
+
+
+def deduplicate_fonts(doc: pymupdf.Document, stats: dict | None = None) -> int:
     """Deduplicate identical embedded FontFile* and ToUnicode streams in O(N) time.
 
     Each ``page.insert_htmlbox`` call embeds its own copy of the font binary and ToUnicode CMap;
     MuPDF's ``garbage=3`` skips binary streams and ``garbage=4`` is quadratic on large books.
     Relinking duplicate streams to a single canonical xref before saving with ``garbage=2`` cuts
-    translated book sizes by ~95% in seconds with pixel-identical output. Free or missing xref
-    entries (common in InDesign/Adobe PDFs) are safely skipped.
+    translated book sizes by ~95% in seconds. Damaged, free or missing xref entries (common in
+    InDesign/Adobe PDFs) are skipped and counted in ``stats["skipped"]``.
     """
     seen: dict[tuple[str, bytes], int] = {}
-    relinked = 0
+    relinked = skipped = 0
 
     def canonical(kind: str, xref: int) -> int:
+        nonlocal skipped
         try:
             if not doc.xref_is_stream(xref):
                 return xref
             digest = hashlib.sha1(doc.xref_stream_raw(xref)).digest()
-        except Exception:
+        except PDF_ERRORS:
+            skipped += 1
             return xref
         return seen.setdefault((kind, digest), xref)
+
+    def relink(x: int, key: str, kind: str):
+        nonlocal relinked, skipped
+        try:
+            t, val = doc.xref_get_key(x, key)
+            if t != "xref":
+                return
+            ref = int(val.split()[0])
+            canon = canonical(kind, ref)
+            if canon != ref:
+                doc.xref_set_key(x, key, f"{canon} 0 R")
+                relinked += 1
+        except PDF_ERRORS:
+            skipped += 1
 
     for x in range(1, doc.xref_length()):
         try:
             _, v_type = doc.xref_get_key(x, "Type")
-        except Exception:
+        except PDF_ERRORS:
+            skipped += 1
             continue
         if v_type == "/FontDescriptor":
             for key in ("FontFile", "FontFile2", "FontFile3"):
-                try:
-                    t, val = doc.xref_get_key(x, key)
-                    if t == "xref":
-                        ref = int(val.split()[0])
-                        canon = canonical(key, ref)
-                        if canon != ref:
-                            doc.xref_set_key(x, key, f"{canon} 0 R")
-                            relinked += 1
-                except Exception:
-                    continue
+                relink(x, key, key)
         elif v_type == "/Font":
-            try:
-                t, val = doc.xref_get_key(x, "ToUnicode")
-                if t == "xref":
-                    ref = int(val.split()[0])
-                    canon = canonical("ToUnicode", ref)
-                    if canon != ref:
-                        doc.xref_set_key(x, "ToUnicode", f"{canon} 0 R")
-                        relinked += 1
-            except Exception:
-                continue
+            relink(x, "ToUnicode", "ToUnicode")
+    if stats is not None:
+        stats["skipped"] = stats.get("skipped", 0) + skipped
     return relinked
+
+
+def save_translated(doc: pymupdf.Document, path: Path, report: dict) -> None:
+    """Save the translated book; font deduplication and compaction are optional, the file is not.
+
+    Deduplication only makes the file smaller, so any failure there is reported and skipped. If the
+    compacting save fails on a damaged source PDF, a plain save is tried before giving up.
+    """
+    try:
+        dedup: dict = {}
+        report["deduplicated_font_streams"] = deduplicate_fonts(doc, dedup)
+        report["dedupe_skipped_objects"] = dedup.get("skipped", 0)
+    except Exception as e:  # an optimisation must never cost the user the book
+        report["deduplicated_font_streams"] = 0
+        report.setdefault("warnings", []).append(f"font deduplication skipped: {e}")
+    try:
+        doc.set_metadata({**doc.metadata, "producer": "Ratica"})
+    except PDF_ERRORS as e:
+        report.setdefault("warnings", []).append(f"metadata not updated: {e}")
+    try:
+        doc.save(path, garbage=2, deflate=True, use_objstms=True)
+    except PDF_ERRORS as e:
+        report.setdefault("warnings", []).append(f"compact save failed ({e}); saved without compaction")
+        doc.save(path, garbage=0, deflate=True)
 
 
 def write_layout_pdf(book: Book, translations: dict[str, str], path, *, report: dict | None = None) -> Path:
@@ -357,31 +387,47 @@ def write_layout_pdf(book: Book, translations: dict[str, str], path, *, report: 
 
         written_parts = 0
         skipped_fit_pages: list[int] = []
+        failed_pages: list[int] = []
+        save_report: dict = {}
         for pno, items in per_page.items():
             page = doc[pno - 1]
-            plans = _plan_page(page, items, skipped=skipped_fit_pages)
+            try:
+                # Planning only reads the page: a failure here leaves the page exactly as it was.
+                page_skipped: list[int] = []
+                plans = _plan_page(page, items, skipped=page_skipped)
+            except PDF_ERRORS as e:
+                failed_pages.append(pno)
+                save_report.setdefault("warnings", []).append(f"page {pno} kept in the original language: {e}")
+                continue
+            skipped_fit_pages += page_skipped
             written_parts += len(plans)
-            for p in plans:
-                for box in _boxes(p.part):  # line by line: a label the text wraps under stays
-                    page.add_redact_annot(box + (0, INSET, 0, -INSET), fill=False)
-            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
-            for p in plans:
-                css = _css(p.part, p.block, p.scale, p.align)
-                # Put the first line on the original baseline (fonts differ in how high they sit in their box).
-                dy = p.part.ascent - _baseline_offset(css) if p.part.ascent else 0.0
-                page.insert_htmlbox(p.rect + (0, dy, 0, dy), p.body, css=css, scale_low=0)
+            try:
+                for p in plans:
+                    for box in _boxes(p.part):  # line by line: a label the text wraps under stays
+                        page.add_redact_annot(box + (0, INSET, 0, -INSET), fill=False)
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                      graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+                for p in plans:
+                    css = _css(p.part, p.block, p.scale, p.align)
+                    # Put the first line on the original baseline (fonts differ in how high they sit in their box).
+                    dy = p.part.ascent - _baseline_offset(css) if p.part.ascent else 0.0
+                    page.insert_htmlbox(p.rect + (0, dy, 0, dy), p.body, css=css, scale_low=0)
+            except PDF_ERRORS as e:  # rare: the page may be partly written, the rest of the book is not lost
+                failed_pages.append(pno)
+                save_report.setdefault("warnings", []).append(f"page {pno} could not be fully written: {e}")
 
-        deduplicated = deduplicate_fonts(doc)
-        doc.set_metadata({**doc.metadata, "producer": "Ratica"})
-        doc.save(path, garbage=2, deflate=True, use_objstms=True)
+        save_translated(doc, path, save_report)
 
     if report is not None:
         skipped_pages.update(skipped_fit_pages)
+        skipped_pages.update(failed_pages)
         report.update({
             "written_parts": written_parts,
             "skipped_fit": len(skipped_fit_pages),
             "skipped_overlap": skipped_overlap,
             "skipped_pages": sorted(skipped_pages),
-            "deduplicated_font_streams": deduplicated,
+            "failed_pages": sorted(failed_pages),
+            "deduplicated_font_streams": save_report.get("deduplicated_font_streams", 0),
+            "warnings": save_report.get("warnings", []),
         })
     return path

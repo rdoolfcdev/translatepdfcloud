@@ -6,6 +6,7 @@ result; ``translate_pdf`` runs one book from start, or from where it paused, to 
 import json
 import shutil
 import time
+import traceback
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from .docmodel import Book
 from .engine import Engine, EngineConfig, make_translator
 from .extract import extract
 from .layout import write_layout_pdf
-from .queue import JobStore, block_cache_key, translate_book
+from .queue import JobStore, block_cache_key, legacy_cache_key, translate_book
 from .render import write_epub, write_pdf
 from .tune import measure
 
@@ -154,12 +155,14 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
     model_tag = Path(settings.model).name if settings and settings.model else ""
     cache_salt = f"{source}->{lang}:{model_tag}"
 
+    errors: list[tuple[str, str]] = []
     with JobStore(work / "job.sqlite") as store:
         done_before = set(store.translations())
         new_words = sum(
             len(b.text.split()) for b in book.blocks
             if b.translatable and b.id not in done_before
-            and not store.done_for_hash(block_cache_key(b, keep_terms, glossary, cache_salt))
+            and not store.reusable(block_cache_key(b, keep_terms, glossary, cache_salt),
+                                   legacy_cache_key(b, keep_terms, glossary))
         )
         t0 = time.monotonic()
 
@@ -167,7 +170,7 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
             translator = make_translator(url, source, lang, glossary=glossary)
             return translate_book(book, store, translator, slots=slots, keep_terms=keep_terms,
                                   on_progress=on_progress, should_stop=should_stop,
-                                  glossary=glossary, cache_salt=cache_salt)
+                                  glossary=glossary, cache_salt=cache_salt, errors=errors)
 
         if server_url:
             finished = run(server_url, settings.slots if settings else 1)
@@ -177,14 +180,19 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
 
         elapsed = time.monotonic() - t0
         kept_ids = set(store.kept_source_ids())
+        failed_ids = set(store.failed_ids())
         translations = store.translations() if finished else {}
 
+    if errors:  # blocks the engine could not translate: they stay in the original and are retried next run
+        (work / "block-errors.txt").write_text("\n".join(f"{i}: {msg}" for i, msg in errors), encoding="utf-8")
     translatable_blocks = sum(1 for b in book.blocks if b.translatable)
     kept_pages = sorted({b.page for b in book.blocks if b.id in kept_ids})
     stats = {
         "translatable_blocks": translatable_blocks,
         "kept_source": len(kept_ids),
         "kept_source_pages": kept_pages,
+        "failed_blocks": len(failed_ids),
+        "failed_block_pages": sorted({b.page for b in book.blocks if b.id in failed_ids}),
         "skipped_fit": 0,
         "skipped_overlap": 0,
         "skipped_pages": [],
@@ -195,17 +203,54 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
     if finished and settings and settings.llama_build and new_words >= LEARN_MIN_WORDS:
         save_settings(learn_speed(settings, new_words, result["seconds"]))
     if finished:
-        first_heading = next((b.id for b in book.blocks if b.kind == "heading"), None)
-        book.title = translations.get(first_heading, book.title)
-        pdf_out = out_dir / f"{pdf.stem}.{lang}.pdf"
-        if reflow_pdf:
-            result["pdf"] = write_pdf(book, translations, pdf_out, lang=lang)
-        else:
-            layout_report: dict = {}
-            result["pdf"] = write_layout_pdf(book, translations, pdf_out, report=layout_report)
-            stats["skipped_fit"] = layout_report.get("skipped_fit", 0)
-            stats["skipped_overlap"] = layout_report.get("skipped_overlap", 0)
-            stats["skipped_pages"] = layout_report.get("skipped_pages", [])
-            stats["deduplicated_font_streams"] = layout_report.get("deduplicated_font_streams", 0)
-        result["epub"] = write_epub(book, translations, out_dir / f"{pdf.stem}.{lang}.epub", lang=lang)
+        _write_outputs(book, translations, pdf, out_dir, lang, work, reflow_pdf, result, stats)
     return result
+
+
+def _write_outputs(book: Book, translations: dict[str, str], pdf: Path, out_dir: Path, lang: str, work: Path,
+                   reflow_pdf: bool, result: dict, stats: dict):
+    """Write the EPUB and the PDF. Hours of translation are already saved, so a failure in one output never
+    costs the other: the EPUB comes first (it does not depend on the page layout), and if the layout PDF cannot
+    be written, a reflowed PDF is written in its place. Details of any failure go to ``write-errors.txt``."""
+    first_heading = next((b.id for b in book.blocks if b.kind == "heading"), None)
+    book.title = translations.get(first_heading, book.title)
+    failures: list[str] = []
+
+    def attempt(what: str, write):
+        try:
+            return write()
+        except Exception as e:
+            failures.append(f"{what}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+            stats["write_errors"].append(f"{what}: {type(e).__name__}: {e}")
+            return None
+
+    stats.setdefault("write_errors", [])
+    stats.setdefault("warnings", [])
+    epub_out = out_dir / f"{pdf.stem}.{lang}.epub"
+    pdf_out = out_dir / f"{pdf.stem}.{lang}.pdf"
+    result["epub"] = attempt("EPUB", lambda: write_epub(book, translations, epub_out, lang=lang))
+    if reflow_pdf:
+        result["pdf"] = attempt("reflowed PDF", lambda: write_pdf(book, translations, pdf_out, lang=lang))
+    else:
+        layout_report: dict = {}
+        result["pdf"] = attempt("layout PDF",
+                                lambda: write_layout_pdf(book, translations, pdf_out, report=layout_report))
+        stats["skipped_fit"] = layout_report.get("skipped_fit", 0)
+        stats["skipped_overlap"] = layout_report.get("skipped_overlap", 0)
+        stats["skipped_pages"] = layout_report.get("skipped_pages", [])
+        stats["failed_pages"] = layout_report.get("failed_pages", [])
+        stats["deduplicated_font_streams"] = layout_report.get("deduplicated_font_streams", 0)
+        stats["warnings"] += layout_report.get("warnings", [])
+        if result["pdf"] is None:  # keep the translation usable: typeset a new PDF instead
+            result["pdf"] = attempt("reflowed PDF (fallback)",
+                                    lambda: write_pdf(book, translations, pdf_out, lang=lang))
+            if result["pdf"] is not None:
+                stats["pdf_fallback"] = "reflow"
+    for path, key in ((pdf_out, "pdf"), (epub_out, "epub")):
+        if result[key] is None:
+            path.unlink(missing_ok=True)  # never leave a half-written file that looks finished
+    if failures:
+        (work / "write-errors.txt").write_text("\n\n".join(failures), encoding="utf-8")
+    if result["pdf"] is None and result["epub"] is None:
+        raise RuntimeError(f"the translation is saved, but no output file could be written; "
+                           f"see {work / 'write-errors.txt'}")

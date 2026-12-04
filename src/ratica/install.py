@@ -97,18 +97,21 @@ def download(url: str, dest, sha256: str, on_progress=None, should_stop=None) ->
     done = part.stat().st_size if part.exists() else 0
     headers = {"Range": f"bytes={done}-"} if done else {}
     with requests.get(url, headers=headers, stream=True, timeout=60) as r:
-        r.raise_for_status()
-        if r.status_code == 200:  # server ignored the range: start over
-            done = 0
-        total = done + int(r.headers.get("Content-Length", 0))
-        with open(part, "ab" if done else "wb") as f:
-            for chunk in r.iter_content(1 << 20):
-                if should_stop and should_stop():
-                    raise InterruptedError("download stopped")
-                f.write(chunk)
-                done += len(chunk)
-                if on_progress:
-                    on_progress(done, total)
+        # 416: the partial file already holds every byte (the app stopped before renaming it).
+        # Nothing more to fetch; the checksum below decides whether it is good or starts over.
+        if not (r.status_code == 416 and done):
+            r.raise_for_status()
+            if r.status_code == 200:  # server ignored the range: start over
+                done = 0
+            total = done + int(r.headers.get("Content-Length", 0))
+            with open(part, "ab" if done else "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    if should_stop and should_stop():
+                        raise InterruptedError("download stopped")
+                    f.write(chunk)
+                    done += len(chunk)
+                    if on_progress:
+                        on_progress(done, total)
     if _sha256(part) != sha256:
         part.unlink()
         raise ChecksumError(f"{dest.name}: checksum mismatch, the download was corrupted")

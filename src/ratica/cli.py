@@ -10,11 +10,12 @@ import argparse
 import json
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import __version__, hardware, lifeline, paths
 from .detect import detect_language
-from .engine import Engine, language_name
+from .engine import LANGUAGES, Engine, language_name
 from .extract import extract
 from .protect import load_glossary
 from .service import Settings, book_estimate, load_settings, prepare, translate_pdf
@@ -75,9 +76,18 @@ def info_command(a) -> int:
     return 0
 
 
+def _is_translation_output(f: Path, target_lang: str) -> bool:
+    """``book.pt.pdf``: a translation this tool wrote, not a book to translate. Any file ending in the target
+    language counts; another language's ending only when the original ``book.pdf`` sits next to it."""
+    name = f.name.lower()
+    if name.endswith(f".{target_lang}.pdf".lower()):
+        return True
+    stem, _, code = f.stem.rpartition(".")
+    return bool(stem) and code.lower() in LANGUAGES and (f.parent / f"{stem}.pdf").exists()
+
+
 def _collect_pdfs(raw_paths: list[str], target_lang: str) -> tuple[list[Path] | None, str | None]:
     pdfs: list[Path] = []
-    suffix = f".{target_lang}.pdf".lower()
     for raw in raw_paths:
         p = Path(raw)
         if not p.exists():
@@ -86,7 +96,7 @@ def _collect_pdfs(raw_paths: list[str], target_lang: str) -> tuple[list[Path] | 
             found = [
                 f for f in sorted(p.iterdir(), key=lambda x: x.name.lower())
                 if f.is_file() and not f.name.startswith(".") and f.suffix.lower() == ".pdf"
-                and not f.name.lower().endswith(suffix)
+                and not _is_translation_output(f, target_lang)
             ]
             pdfs.extend(found)
         else:
@@ -96,20 +106,36 @@ def _collect_pdfs(raw_paths: list[str], target_lang: str) -> tuple[list[Path] | 
     return pdfs, None
 
 
+def _pages(values) -> str:
+    values = list(values)
+    return ", ".join(map(str, values[:15])) + (" …" if len(values) > 15 else "")
+
+
 def _report_stats(stats: dict):
     if stats.get("translatable_blocks", 1) == 0:
         _err("Warning: no translatable text found (this PDF may be scanned/image-only).")
         return
     notes = []
     if stats.get("kept_source"):
-        pages = ", ".join(map(str, stats.get("kept_source_pages", [])[:15]))
-        notes.append(f"{stats['kept_source']} kept in original after protection/length check (pages: {pages})")
+        notes.append(f"{stats['kept_source']} kept in original after protection/length check "
+                     f"(pages: {_pages(stats.get('kept_source_pages', []))})")
+    if stats.get("failed_blocks"):
+        notes.append(f"{stats['failed_blocks']} could not be translated (engine errors) and stay in the original; "
+                     f"running the same command again retries them "
+                     f"(pages: {_pages(stats.get('failed_block_pages', []))})")
     if stats.get("skipped_fit") or stats.get("skipped_overlap"):
         total = stats.get("skipped_fit", 0) + stats.get("skipped_overlap", 0)
-        pages = ", ".join(map(str, stats.get("skipped_pages", [])[:15]))
-        notes.append(f"{total} kept in original to avoid layout overflow/overlap (pages: {pages})")
+        notes.append(f"{total} kept in original to avoid layout overflow/overlap "
+                     f"(pages: {_pages(stats.get('skipped_pages', []))})")
     if notes:
         _err("Note: " + "; ".join(notes))
+    for warning in stats.get("warnings", []):
+        _err(f"Warning: {warning}")
+    for error in stats.get("write_errors", []):
+        _err(f"Warning: could not write the {error}")
+    if stats.get("pdf_fallback") == "reflow":
+        _err("Warning: the page layout could not be kept for this book, so the PDF is a newly typeset (reflowed) "
+             "one; the details are in write-errors.txt in the .ratica folder.")
 
 
 def translate_command(a) -> int:
@@ -137,13 +163,17 @@ def translate_command(a) -> int:
         if a.slots:
             settings.slots = a.slots
 
-    def run_one(pdf: Path, shared_url: str | None):
+    def run_one(pdf: Path, shared_url: str | None) -> bool:
         book = extract(pdf)
         source = a.source
         if source == "auto":
             sample = " ".join(b.text for b in book.blocks if b.translatable)[:20000]
             source = detect_language(sample) or "en"
             _err(f"Source language: {language_name(source)} (detected; use --source to change it)")
+        if source == a.to:
+            _err(f"error: {pdf.name} is already in {language_name(a.to)}; nothing to translate "
+                 f"(use --source if the detection is wrong)")
+            return False
         if use_installed:
             minutes = book_estimate(book, settings) / 60
             _err(f"Estimated time on this computer: about {max(1, round(minutes))} min")
@@ -154,19 +184,44 @@ def translate_command(a) -> int:
         )
         _err("")
         _report_stats(result.get("stats") or {})
-        _err(f"Wrote {result['pdf']}\nWrote {result['epub']}")
+        for key in ("pdf", "epub"):
+            if result[key]:
+                _err(f"Wrote {result[key]}")
+        return True
 
-    if len(pdfs) > 1 and not a.server_url:
-        with Engine(settings.engine_config(), log_path=paths.logs_dir() / "batch-llama-server.log") as engine:
-            for idx, pdf in enumerate(pdfs, 1):
-                _err(f"[{idx}/{len(pdfs)}] {pdf.name}")
-                run_one(pdf, engine.url)
-    else:
+    if len(pdfs) == 1:  # one book: an error ends the run with its full traceback
+        return 0 if run_one(pdfs[0], a.server_url) else 2
+
+    # Several books: one that fails (damaged PDF, engine error) does not stop the others.
+    failed: list[str] = []
+
+    def run_all(url: str | None):
         for idx, pdf in enumerate(pdfs, 1):
-            if len(pdfs) > 1:
-                _err(f"[{idx}/{len(pdfs)}] {pdf.name}")
-            run_one(pdf, a.server_url)
+            _err(f"[{idx}/{len(pdfs)}] {pdf.name}")
+            try:
+                if not run_one(pdf, url):
+                    failed.append(pdf.name)
+            except Exception as e:
+                _err(f"\nerror: {pdf.name} failed: {type(e).__name__}: {e} (its progress is saved)")
+                (paths.logs_dir() / f"failed-{pdf.stem}.txt").write_text(traceback.format_exc(), encoding="utf-8")
+                failed.append(pdf.name)
+
+    if a.server_url:
+        run_all(a.server_url)
+    else:
+        with Engine(settings.engine_config(), log_path=paths.logs_dir() / "batch-llama-server.log") as engine:
+            run_all(engine.url)
+    if failed:
+        _err(f"{len(failed)} of {len(pdfs)} book(s) failed: {', '.join(failed)}. Details in {paths.logs_dir()}")
+        return 1
     return 0
+
+
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
 
 
 def main(argv=None) -> int:
@@ -179,12 +234,15 @@ def main(argv=None) -> int:
 
     t = sub.add_parser("translate", help="translate PDF file(s) or folder(s) into PDF + EPUB")
     t.add_argument("pdf", nargs="+", help="PDF file(s) or folder(s) to translate")
-    t.add_argument("--to", required=True, help="target language code, e.g. tr, de, zh")
-    t.add_argument("--source", default="auto", help="source language code (default: detected from the book)")
+    codes = sorted(LANGUAGES)
+    t.add_argument("--to", required=True, choices=codes, metavar="LANG",
+                   help=f"target language code: {', '.join(codes)}")
+    t.add_argument("--source", default="auto", choices=["auto", *codes], metavar="LANG",
+                   help="source language code (default: detected from the book)")
     t.add_argument("--out", help="output folder (default: next to the PDF)")
     t.add_argument("--keep", help="comma-separated names that must not be translated")
     t.add_argument("--glossary", help="CSV file of source,target terminology pairs")
-    t.add_argument("--slots", type=int, help="paragraphs translated at once (default: measured)")
+    t.add_argument("--slots", type=_positive_int, help="paragraphs translated at once (default: measured)")
     t.add_argument("--reflow", action="store_true",
                    help="typeset a new PDF instead of keeping the original page layout")
     adv = t.add_argument_group("advanced: use your own engine")
@@ -195,10 +253,8 @@ def main(argv=None) -> int:
 
     a = ap.parse_args(argv)
     if a.command in ("setup", "translate"):
-        dirs = [paths.engines_dir()]
-        if a.command == "translate" and a.llama_server:
-            dirs.append(Path(a.llama_server).resolve().parent)
-        lifeline.kill_orphans(*dirs)  # engines left behind by an earlier crash
+        foreign = [Path(a.llama_server).resolve().parent] if a.command == "translate" and a.llama_server else []
+        lifeline.kill_orphans(paths.engines_dir(), foreign_dirs=foreign)  # engines left behind by an earlier crash
     return {"setup": setup_command, "info": info_command, "translate": translate_command}[a.command](a)
 
 

@@ -18,6 +18,15 @@ from .protect import matching_glossary
 CJK_CHARS = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 
+
+class TranslationRejected(Exception):
+    """The engine refused this text (for example, too long for its context): sending it again will not help,
+    but a shorter piece of it may work."""
+
+
+class TranslationTruncated(TranslationRejected):
+    """The answer kept stopping at the token limit, so it is incomplete and must not be saved."""
+
 LANGUAGES = {
     "en": "English", "tr": "Turkish", "az": "Azerbaijani", "de": "German", "fr": "French", "es": "Spanish",
     "it": "Italian", "pt": "Portuguese", "nl": "Dutch", "pl": "Polish", "ro": "Romanian", "cs": "Czech",
@@ -44,7 +53,8 @@ class EngineConfig:
 def server_args(cfg: EngineConfig, port: int) -> list[str]:
     args = [str(cfg.server), "-m", str(cfg.model), "--host", "127.0.0.1", "--port", str(port),
             "-np", str(cfg.slots), "-c", str(cfg.slots * cfg.ctx_per_slot), "-fa", "on",
-            "--jinja", "-rea", "off"]
+            "--jinja", "-rea", "off",
+            "--alias", lifeline.ENGINE_MARK]  # marks the engines Ratica started, for orphan clean-up
     if cfg.gpu:
         args += ["-fit", "on", "-fitt", str(cfg.fit_margin_mib)]
     else:
@@ -167,6 +177,9 @@ def make_translator(url: str, source: str, target: str, max_tokens: int = 4096, 
                 if r.status_code in TRANSIENT_STATUS and attempt < retries:
                     time.sleep(retry_delay * (2 ** attempt))
                     continue
+                if 400 <= r.status_code < 500 and r.status_code not in TRANSIENT_STATUS:
+                    # Usually "the request exceeds the available context size": a property of this text.
+                    raise TranslationRejected(f"HTTP {r.status_code}: {r.text[:300]}")
                 r.raise_for_status()
                 return r.json()
             except (requests.Timeout, requests.ConnectionError) as e:
@@ -198,6 +211,9 @@ def make_translator(url: str, source: str, target: str, max_tokens: int = 4096, 
         if choice.get("finish_reason") == "length" and limit < max_tokens:
             payload["max_tokens"] = min(max_tokens, max(limit * 2, limit + 256))
             choice = _post(payload)["choices"][0]
+        if choice.get("finish_reason") == "length":
+            # Still cut off (or the model is looping): saving it would silently lose the end of the text.
+            raise TranslationTruncated(f"answer cut off at {payload['max_tokens']} tokens")
         return choice["message"]["content"].strip()
 
     translate.accepts_context = True

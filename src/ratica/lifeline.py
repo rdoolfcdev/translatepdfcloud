@@ -24,6 +24,10 @@ _running: set = set()
 _lock = threading.Lock()
 _jobs = []  # Windows job handles; closing them (at process end) closes the engines
 
+# Passed to every engine Ratica starts (as its model alias), so an orphan can be told apart from a
+# llama-server someone else runs from the same folder.
+ENGINE_MARK = "ratica-engine"
+
 
 def register(proc: subprocess.Popen):
     with _lock:
@@ -155,16 +159,35 @@ def _is_ours(exe: str | None, engines_dir: Path) -> bool:
         return False
 
 
-def kill_orphans(*engines_dirs: Path) -> int:
-    """Stop engines started from any of ``engines_dirs`` whose parent process is gone. Returns how many."""
+def _is_engine(exe: str | None) -> bool:
+    return bool(exe) and Path(exe).name.lower().startswith("llama-server")
+
+
+def _has_mark(cmdline) -> bool:
+    return bool(cmdline) and ENGINE_MARK in cmdline
+
+
+def kill_orphans(*engines_dirs: Path, foreign_dirs=()) -> int:
+    """Stop engines whose parent process is gone. Returns how many.
+
+    Only ``llama-server`` processes are ever considered. From ``engines_dirs`` (Ratica's own engines folder)
+    any such orphan is stopped. From ``foreign_dirs`` (a llama-server the user pointed Ratica at, in a folder
+    other programs may share) only engines that carry Ratica's mark are, so a server the user runs on their
+    own, for example as a service, is left alone.
+    """
     dirs = [Path(d) for d in engines_dirs if d]
-    if not dirs:
+    foreign = [Path(d) for d in foreign_dirs if d]
+    if not dirs and not foreign:
         return 0
     killed = 0
-    for proc in psutil.process_iter(["pid", "exe"]):
+    for proc in psutil.process_iter(["pid", "exe", "cmdline"]):
         try:
             exe = proc.info.get("exe")
-            if not any(_is_ours(exe, d) for d in dirs):
+            if not _is_engine(exe):
+                continue
+            ours = any(_is_ours(exe, d) for d in dirs) or (
+                any(_is_ours(exe, d) for d in foreign) and _has_mark(proc.info.get("cmdline")))
+            if not ours:
                 continue
             ppid = proc.ppid()
             parent_started = None if ppid in (0, 1) else _start_time(ppid)
