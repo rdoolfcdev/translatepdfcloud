@@ -446,3 +446,34 @@ def test_layout_report_tracks_blocks_that_could_not_fit(tmp_path):
     write_layout_pdf(book, {label.id: "Muito longo " * 40}, tmp_path / "out.pdf", report=report)
     assert report["skipped_fit"] >= 1
     assert 1 in report["skipped_pages"]
+
+
+def test_deduplicate_fonts_skips_missing_xref_entries(tmp_path):
+    from ratica.layout import deduplicate_fonts
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for i in range(4):
+        page.insert_htmlbox(pymupdf.Rect(72, 72 + i * 40, 400, 105 + i * 40),
+                            f"Sample text {i}", css="* { font-family: Times; font-size: 11px; }")
+
+    # Simulate a missing/free xref slot (as found in Adobe InDesign PDFs) alongside valid font streams.
+    real_get_key = doc.xref_get_key
+    broken_xref = doc.xref_length() - 1
+
+    class ProxyDoc:
+        def __getattr__(self, name):
+            return getattr(doc, name)
+
+        def xref_get_key(self, xref, key):
+            if xref == broken_xref:
+                raise pymupdf.mupdf.FzErrorFormat(f"code=7: cannot find object in xref ({xref} 0 R)")
+            return real_get_key(xref, key)
+
+    relinked = deduplicate_fonts(ProxyDoc())
+    assert relinked > 0
+    out = tmp_path / "clean.pdf"
+    doc.save(out, garbage=2, deflate=True, use_objstms=True)
+    doc.close()
+    with pymupdf.open(out) as reopened:
+        assert "Sample text 0" in reopened[0].get_text()

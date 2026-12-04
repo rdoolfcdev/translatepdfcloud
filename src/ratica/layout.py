@@ -274,36 +274,49 @@ def deduplicate_fonts(doc: pymupdf.Document) -> int:
     Each ``page.insert_htmlbox`` call embeds its own copy of the font binary and ToUnicode CMap;
     MuPDF's ``garbage=3`` skips binary streams and ``garbage=4`` is quadratic on large books.
     Relinking duplicate streams to a single canonical xref before saving with ``garbage=2`` cuts
-    translated book sizes by ~95% in seconds with pixel-identical output.
+    translated book sizes by ~95% in seconds with pixel-identical output. Free or missing xref
+    entries (common in InDesign/Adobe PDFs) are safely skipped.
     """
     seen: dict[tuple[str, bytes], int] = {}
     relinked = 0
 
     def canonical(kind: str, xref: int) -> int:
-        if not doc.xref_is_stream(xref):
+        try:
+            if not doc.xref_is_stream(xref):
+                return xref
+            digest = hashlib.sha1(doc.xref_stream_raw(xref)).digest()
+        except Exception:
             return xref
-        digest = hashlib.sha1(doc.xref_stream_raw(xref)).digest()
         return seen.setdefault((kind, digest), xref)
 
     for x in range(1, doc.xref_length()):
-        _, v_type = doc.xref_get_key(x, "Type")
+        try:
+            _, v_type = doc.xref_get_key(x, "Type")
+        except Exception:
+            continue
         if v_type == "/FontDescriptor":
             for key in ("FontFile", "FontFile2", "FontFile3"):
-                t, val = doc.xref_get_key(x, key)
+                try:
+                    t, val = doc.xref_get_key(x, key)
+                    if t == "xref":
+                        ref = int(val.split()[0])
+                        canon = canonical(key, ref)
+                        if canon != ref:
+                            doc.xref_set_key(x, key, f"{canon} 0 R")
+                            relinked += 1
+                except Exception:
+                    continue
+        elif v_type == "/Font":
+            try:
+                t, val = doc.xref_get_key(x, "ToUnicode")
                 if t == "xref":
                     ref = int(val.split()[0])
-                    canon = canonical(key, ref)
+                    canon = canonical("ToUnicode", ref)
                     if canon != ref:
-                        doc.xref_set_key(x, key, f"{canon} 0 R")
+                        doc.xref_set_key(x, "ToUnicode", f"{canon} 0 R")
                         relinked += 1
-        elif v_type == "/Font":
-            t, val = doc.xref_get_key(x, "ToUnicode")
-            if t == "xref":
-                ref = int(val.split()[0])
-                canon = canonical("ToUnicode", ref)
-                if canon != ref:
-                    doc.xref_set_key(x, "ToUnicode", f"{canon} 0 R")
-                    relinked += 1
+            except Exception:
+                continue
     return relinked
 
 
