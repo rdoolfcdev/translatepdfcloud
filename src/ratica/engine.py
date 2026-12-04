@@ -1,6 +1,7 @@
 """Run llama-server as a child process on localhost and translate text through it."""
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -27,6 +28,25 @@ class TranslationRejected(Exception):
 class TranslationTruncated(TranslationRejected):
     """The answer kept stopping at the token limit, so it is incomplete and must not be saved."""
 
+
+class EngineStopped(RuntimeError):
+    """llama-server died or stopped answering, and restarting it did not get the translation going again."""
+
+
+def describe_exit(code: int | None) -> str:
+    """Say in words why llama-server is gone, from its exit code (None: still running, but not answering)."""
+    if code is None:
+        return "llama-server stopped answering"
+    if code == -9:  # Linux/macOS: SIGKILL, which the out-of-memory killer sends without a word in the log
+        return "llama-server was killed (SIGKILL), almost always because the computer ran out of memory (RAM)"
+    if code < 0:
+        try:
+            name = signal.Signals(-code).name
+        except ValueError:
+            name = f"signal {-code}"
+        return f"llama-server was stopped by {name}"
+    return f"llama-server exited with code {code}"
+
 LANGUAGES = {
     "en": "English", "tr": "Turkish", "az": "Azerbaijani", "de": "German", "fr": "French", "es": "Spanish",
     "it": "Italian", "pt": "Portuguese", "nl": "Dutch", "pl": "Polish", "ro": "Romanian", "cs": "Czech",
@@ -48,12 +68,16 @@ class EngineConfig:
     ctx_per_slot: int = 4096
     gpu: bool = True
     fit_margin_mib: int = 1024  # GPU memory always left free so the computer stays usable
+    # Host RAM for llama-server's prompt cache. Its default (8 GiB) fills up within minutes, since every
+    # paragraph is a new prompt, and is more than a 12 GB Colab VM can spare: the system then kills the engine.
+    # Paragraphs share little more than the system prompt, which each slot keeps anyway, so a small cache is enough.
+    cache_ram_mib: int = 1024
 
 
 def server_args(cfg: EngineConfig, port: int) -> list[str]:
     args = [str(cfg.server), "-m", str(cfg.model), "--host", "127.0.0.1", "--port", str(port),
             "-np", str(cfg.slots), "-c", str(cfg.slots * cfg.ctx_per_slot), "-fa", "on",
-            "--jinja", "-rea", "off",
+            "--jinja", "-rea", "off", "--cache-ram", str(cfg.cache_ram_mib),
             "--alias", lifeline.ENGINE_MARK]  # marks the engines Ratica started, for orphan clean-up
     if cfg.gpu:
         args += ["-fit", "on", "-fitt", str(cfg.fit_margin_mib)]
@@ -78,7 +102,8 @@ def _free_port() -> int:
 
 
 class Engine:
-    """Context manager: starts llama-server, waits until it is ready, stops it on exit."""
+    """Context manager: starts llama-server, waits until it is ready, stops it on exit. ``restart`` starts it
+    again (on a new port, so read ``url`` afresh) after it died."""
 
     def __init__(self, cfg: EngineConfig, log_path=None, timeout_s: int = 600):
         self.cfg = cfg
@@ -100,7 +125,26 @@ class Engine:
         return env
 
     def __enter__(self):
-        self._log_file = open(self.log_path, "w", encoding="utf-8") if self.log_path else None
+        self._start("w")
+        return self
+
+    def exit_code(self) -> int | None:
+        """The engine's exit code once it has ended; None while it runs (or before it started)."""
+        return self.proc.poll() if self.proc else None
+
+    def restart(self, reason: str = ""):
+        """Stop the engine if it still runs and start it again. The log continues after a marker line, so what
+        happened before the restart is kept."""
+        self.__exit__(None, None, None)
+        self.port = _free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._start("a", note=f"\n--- Ratica restarted llama-server: {reason or 'requested'} ---\n")
+
+    def _start(self, mode: str, note: str = ""):
+        self._log_file = open(self.log_path, mode, encoding="utf-8") if self.log_path else None
+        if self._log_file is not None and note:
+            self._log_file.write(note)
+            self._log_file.flush()
         log = self._log_file if self._log_file is not None else subprocess.DEVNULL
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         try:
@@ -115,7 +159,7 @@ class Engine:
                 try:
                     if requests.get(f"{self.url}/health", timeout=2,
                                     proxies={"http": None, "https": None}).json().get("status") == "ok":
-                        return self
+                        return
                 except requests.RequestException:
                     pass
                 time.sleep(0.5)

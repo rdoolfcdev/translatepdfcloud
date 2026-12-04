@@ -377,3 +377,127 @@ def test_a_book_already_in_the_target_language_is_not_sent(fake_llama, tmp_path,
     pdf = write_pages(tmp_path / "en.pdf", [[("This book is written in English and stays in English.", "helv", 11, 90)]])
     assert main(["translate", str(pdf), "--to", "en", "--source", "en", "--server-url", url]) == 2
     assert seen == [] and "already in English" in capsys.readouterr().err
+
+
+# --- an engine that dies mid-book (Colab: the out-of-memory killer ends llama-server without a word) ---------------
+
+# A stand-in for llama-server, started by the real Engine. After `crash_after` translations it exits at once, as if
+# killed: once if `marker` names a file (created on the crash), on every start if `marker` is "-".
+FAKE_SERVER = r'''
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+port, marker, crash_after = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+served = 0
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._send({"status": "ok"})
+
+    def do_POST(self):
+        global served
+        self.rfile.read(int(self.headers["Content-Length"]))
+        served += 1
+        if served > crash_after and (marker == "-" or not os.path.exists(marker)):
+            if marker != "-":
+                open(marker, "w").close()
+            print("fake engine: killed", flush=True)
+            os._exit(3)
+        self._send({"choices": [{"message": {"content": "Merhaba."}, "finish_reason": "stop"}]})
+
+    def log_message(self, *a):
+        pass
+
+print("fake engine ready", flush=True)
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+'''
+
+
+@pytest.fixture
+def fake_engine(monkeypatch, tmp_path):
+    """Make the real Engine start FAKE_SERVER; returns ``configure(marker, crash_after, slots) -> Settings``."""
+    import functools
+    import sys
+    from ratica import engine as engine_mod, service
+
+    # No waiting between retries: a dead engine is noticed at once.
+    monkeypatch.setattr(service, "make_translator",
+                        functools.partial(engine_mod.make_translator, retries=0, retry_delay=0))
+
+    def configure(marker: str, crash_after: int, slots: int = 2):
+        monkeypatch.setattr(engine_mod, "server_args", lambda cfg, port: [
+            sys.executable, "-I", "-c", FAKE_SERVER, str(port), marker, str(crash_after)])
+        return service.Settings("gpu", str(tmp_path / "llama-server"), str(tmp_path / "m.gguf"), slots, 0, "")
+
+    return configure
+
+
+def test_engine_args_keep_the_prompt_cache_small(tmp_path):
+    args = server_args(EngineConfig(server=tmp_path / "s", model=tmp_path / "m.gguf"), port=9000)
+    assert args[args.index("--cache-ram") + 1] == "1024"  # llama-server's default, 8 GiB, sank a 12 GB Colab VM
+
+
+def test_the_way_an_engine_ended_is_put_in_words():
+    from ratica.engine import describe_exit
+    assert "ran out of memory" in describe_exit(-9)
+    assert describe_exit(None) == "llama-server stopped answering"
+    assert describe_exit(3) == "llama-server exited with code 3"
+
+
+def test_a_dead_engine_is_restarted_and_the_book_finishes(book_pdf, fake_engine, tmp_path):
+    from ratica import service
+    settings = fake_engine(str(tmp_path / "crashed-once"), crash_after=2)
+    heard = []
+    out = tmp_path / "out"
+    result = service.translate_pdf(book_pdf, "tr", settings, out_dir=out, log=heard.append)
+    assert result["finished"] and result["pdf"].exists() and result["epub"].exists()
+    assert result["stats"]["engine_restarts"] == ["llama-server exited with code 3"]
+    assert result["stats"]["failed_blocks"] == 0
+    assert heard and "restarting it" in heard[0]
+    log = (out / "book.tr.ratica" / "llama-server.log").read_text(encoding="utf-8")
+    assert "fake engine: killed" in log and "Ratica restarted llama-server" in log  # the crash stays in the log
+
+
+def test_an_engine_that_keeps_dying_stops_with_a_clear_error(book_pdf, fake_engine, tmp_path):
+    from ratica import service
+    from ratica.engine import EngineStopped
+    settings = fake_engine("-", crash_after=0, slots=1)
+    heard = []
+    with pytest.raises(EngineStopped, match="run the same command again"):
+        service.translate_pdf(book_pdf, "tr", settings, out_dir=tmp_path / "out", log=heard.append)
+    assert len(heard) == service.MAX_FRUITLESS_RESTARTS  # it tried a few times, then gave up
+
+
+def test_the_engine_restarts_on_a_new_port_and_keeps_its_log(fake_engine, tmp_path):
+    from ratica.engine import Engine
+    settings = fake_engine("-", crash_after=99)
+    log = tmp_path / "engine.log"
+    with Engine(settings.engine_config(), log_path=log, timeout_s=30) as engine:
+        first_url = engine.url
+        engine.proc.kill()
+        engine.proc.wait(timeout=10)
+        assert engine.exit_code() is not None
+        engine.restart("test")
+        assert engine.exit_code() is None and engine.url != first_url
+    text = log.read_text(encoding="utf-8")
+    assert text.count("fake engine ready") == 2 and "Ratica restarted llama-server: test" in text
+
+
+def test_the_command_line_explains_a_dead_engine_without_a_traceback(book_pdf, fake_engine, tmp_path, monkeypatch,
+                                                                     capsys):
+    from ratica.cli import main
+    monkeypatch.setenv("RATICA_HOME", str(tmp_path / "home"))
+    fake_engine("-", crash_after=0, slots=1)
+    code = main(["translate", str(book_pdf), "--to", "tr", "--source", "en", "--slots", "1",
+                 "--llama-server", str(tmp_path / "llama-server"), "--model", str(tmp_path / "m.gguf"),
+                 "--out", str(tmp_path / "out")])
+    err = capsys.readouterr().err
+    assert code == 1 and "Traceback" not in err
+    assert "error: llama-server exited with code 3" in err and "run the same command again" in err

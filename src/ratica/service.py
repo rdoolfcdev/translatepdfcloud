@@ -12,10 +12,10 @@ from pathlib import Path
 
 from . import hardware, install, paths
 from .docmodel import Book
-from .engine import Engine, EngineConfig, make_translator
+from .engine import Engine, EngineConfig, EngineStopped, describe_exit, make_translator
 from .extract import extract
 from .layout import write_layout_pdf
-from .queue import JobStore, block_cache_key, legacy_cache_key, translate_book
+from .queue import ENGINE_ERRORS, JobStore, block_cache_key, legacy_cache_key, translate_book
 from .render import write_epub, write_pdf
 from .tune import measure
 
@@ -142,11 +142,13 @@ def work_dir(pdf: Path, out_dir: Path, lang: str, *, create: bool = True) -> Pat
 def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None, source: str = "en",
                   server_url: str | None = None, keep_terms=(), on_progress=None, should_stop=None,
                   reflow_pdf: bool = False, *, book: Book | None = None,
-                  glossary: dict[str, str] | None = None) -> dict:
+                  glossary: dict[str, str] | None = None, engine: Engine | None = None, log=None) -> dict:
     """Translate one PDF. Returns {"finished", "pdf", "epub", "seconds", "stats"}; paused jobs resume on the next call.
 
     The PDF keeps the original page layout unless ``reflow_pdf`` asks for a newly typeset book;
-    the EPUB is always reflowed.
+    the EPUB is always reflowed. The engine is ``server_url`` (run by someone else), else ``engine`` (shared by
+    several books), else one started here from ``settings``. An engine Ratica runs is restarted if it dies;
+    ``log(message)`` hears about it.
     """
     pdf = Path(pdf)
     out_dir = Path(out_dir) if out_dir else pdf.parent
@@ -172,11 +174,14 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
                                   on_progress=on_progress, should_stop=should_stop,
                                   glossary=glossary, cache_salt=cache_salt, errors=errors)
 
+        restarts: list[str] = []
         if server_url:
             finished = run(server_url, settings.slots if settings else 1)
+        elif engine is not None:
+            finished = _run_restarting(engine, run, engine.cfg.slots, store, restarts, log)
         else:
-            with Engine(settings.engine_config(), log_path=work / "llama-server.log") as engine:
-                finished = run(engine.url, settings.slots)
+            with Engine(settings.engine_config(), log_path=work / "llama-server.log") as own:
+                finished = _run_restarting(own, run, settings.slots, store, restarts, log)
 
         elapsed = time.monotonic() - t0
         kept_ids = set(store.kept_source_ids())
@@ -197,6 +202,7 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
         "skipped_overlap": 0,
         "skipped_pages": [],
         "deduplicated_font_streams": 0,
+        "engine_restarts": restarts,
     }
     result = {"finished": finished, "pdf": None, "epub": None, "seconds": elapsed, "stats": stats}
     # Learn this computer's real speed from whole books run on the installed engine.
@@ -205,6 +211,35 @@ def translate_pdf(pdf, lang: str, settings: Settings | None = None, out_dir=None
     if finished:
         _write_outputs(book, translations, pdf, out_dir, lang, work, reflow_pdf, result, stats)
     return result
+
+
+MAX_FRUITLESS_RESTARTS = 3  # restarts in a row that did not finish a single paragraph: something else is wrong
+
+
+def _run_restarting(engine: Engine, run, slots: int, store: JobStore, restarts: list[str], log=None) -> bool:
+    """``run(url, slots)`` on ``engine``; if the engine dies or stops answering, restart it and go on from where
+    the work stopped (everything finished is already saved). ``restarts`` collects the reasons."""
+    fruitless = 0
+    done_at_restart = None  # blocks finished when the engine was last restarted
+    while True:
+        try:
+            return run(engine.url, slots)
+        except ENGINE_ERRORS as e:
+            why = describe_exit(engine.exit_code())
+            done = store.counts()[0]
+            fruitless = fruitless + 1 if done == done_at_restart else 0
+            if fruitless >= MAX_FRUITLESS_RESTARTS:
+                raise EngineStopped(f"{why}, again and again without finishing a paragraph, so the run stops here; "
+                                    f"the progress is saved: run the same command again to continue") from e
+            restarts.append(why)
+            if log:
+                log(f"{why}; restarting it (the work done so far is saved)")
+            done_at_restart = done
+            try:
+                engine.restart(why)
+            except (RuntimeError, TimeoutError, OSError) as start_error:
+                raise EngineStopped(f"{why}, and it could not be started again ({start_error}); the progress is "
+                                    f"saved: run the same command again to continue") from start_error
 
 
 def _write_outputs(book: Book, translations: dict[str, str], pdf: Path, out_dir: Path, lang: str, work: Path,

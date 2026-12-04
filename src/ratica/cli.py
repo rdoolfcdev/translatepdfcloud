@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import __version__, hardware, lifeline, paths
 from .detect import detect_language
-from .engine import LANGUAGES, Engine, language_name
+from .engine import LANGUAGES, Engine, EngineStopped, language_name
 from .extract import extract
 from .protect import load_glossary
 from .service import Settings, book_estimate, load_settings, prepare, translate_pdf
@@ -133,6 +133,10 @@ def _report_stats(stats: dict):
         _err(f"Warning: {warning}")
     for error in stats.get("write_errors", []):
         _err(f"Warning: could not write the {error}")
+    restarts = stats.get("engine_restarts") or []
+    if restarts:
+        _err(f"Warning: the engine stopped {len(restarts)} time(s) during this book and was restarted; no work was "
+             f"lost (last time: {restarts[-1]})")
     if stats.get("pdf_fallback") == "reflow":
         _err("Warning: the page layout could not be kept for this book, so the PDF is a newly typeset (reflowed) "
              "one; the details are in write-errors.txt in the .ratica folder.")
@@ -163,7 +167,7 @@ def translate_command(a) -> int:
         if a.slots:
             settings.slots = a.slots
 
-    def run_one(pdf: Path, shared_url: str | None) -> bool:
+    def run_one(pdf: Path, shared_url: str | None, engine: Engine | None = None) -> bool:
         book = extract(pdf)
         source = a.source
         if source == "auto":
@@ -180,7 +184,7 @@ def translate_command(a) -> int:
         result = translate_pdf(
             pdf, a.to, settings, out_dir=a.out, source=source, server_url=shared_url,
             keep_terms=keep, on_progress=_progress_printer(), reflow_pdf=a.reflow,
-            book=book, glossary=glossary,
+            book=book, glossary=glossary, engine=engine, log=lambda message: _err(f"\n{message}"),
         )
         _err("")
         _report_stats(result.get("stats") or {})
@@ -190,16 +194,20 @@ def translate_command(a) -> int:
         return True
 
     if len(pdfs) == 1:  # one book: an error ends the run with its full traceback
-        return 0 if run_one(pdfs[0], a.server_url) else 2
+        try:
+            return 0 if run_one(pdfs[0], a.server_url) else 2
+        except EngineStopped as e:  # not a bug: the traceback would only hide the reason
+            _err(f"\nerror: {e}")
+            return 1
 
     # Several books: one that fails (damaged PDF, engine error) does not stop the others.
     failed: list[str] = []
 
-    def run_all(url: str | None):
+    def run_all(url: str | None, engine: Engine | None = None):
         for idx, pdf in enumerate(pdfs, 1):
             _err(f"[{idx}/{len(pdfs)}] {pdf.name}")
             try:
-                if not run_one(pdf, url):
+                if not run_one(pdf, url, engine):
                     failed.append(pdf.name)
             except Exception as e:
                 _err(f"\nerror: {pdf.name} failed: {type(e).__name__}: {e} (its progress is saved)")
@@ -210,7 +218,7 @@ def translate_command(a) -> int:
         run_all(a.server_url)
     else:
         with Engine(settings.engine_config(), log_path=paths.logs_dir() / "batch-llama-server.log") as engine:
-            run_all(engine.url)
+            run_all(None, engine)  # restarted if it dies, and the next book then gets the new one
     if failed:
         _err(f"{len(failed)} of {len(pdfs)} book(s) failed: {', '.join(failed)}. Details in {paths.logs_dir()}")
         return 1
